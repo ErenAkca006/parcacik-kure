@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Işıktan Semazen</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#04070d;overflow:hidden;color:#dff6ff;font:16px/1.45 system-ui,"Segoe UI",Roboto,sans-serif}
+#gl{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
+.bar{position:fixed;left:16px;top:16px;display:flex;gap:8px}
+button{font:inherit;color:inherit;background:#12203a;border:1px solid #2b4a75;border-radius:10px;min-height:44px;padding:0 14px;cursor:pointer}
+button:hover{background:#1a2f54}button:focus-visible{outline:2px solid #5ff;outline-offset:2px}
+button:disabled{opacity:.6;cursor:default}
+#prev{position:fixed;right:16px;top:16px;width:min(200px,34vw);border-radius:10px;border:1px solid #2b4a75;display:none}
+#msg{position:fixed;left:50%;bottom:52px;transform:translateX(-50%);width:min(92vw,600px);text-align:center;color:#a9c9dc;pointer-events:none;transition:opacity .6s}
+#dot{position:fixed;left:50%;bottom:22px;width:12px;height:12px;margin-left:-6px;border-radius:50%;border:2px solid #2fe08a}
+#dot.on{background:#2fe08a}
+body.clean .bar,body.clean #prev,body.clean #msg{display:none}
+</style></head><body>
+<canvas id="gl"></canvas>
+<div class="bar"><button id="cam">Kamerayı aç</button><button id="col">Renk</button><button id="full">Tam ekran</button></div>
+<canvas id="prev" width="320" height="240"></canvas>
+<video id="vid" playsinline muted style="position:fixed;width:2px;height:2px;opacity:0;pointer-events:none"></video>
+<div id="msg" role="status">Kamerayı aç ve elini göster. Kamerasız denemek için ekrana basılı tut.</div>
+<div id="dot"></div>
+<script>
+{
+/* ---------- AYARLAR ---------- */
+const SPEED = 2.3;         // el tam açıkken dönüş hızı (radyan/saniye); 6.28 = saniyede bir tur
+const RHYTHM = 0.30;       // dönüşün ritmi: 0 = sabit hız, 0.5 = belirgin hızlanıp yavaşlama
+const FRIENDS = 8;         // el açık kaldıkça katılan semazen sayısı (0-8)
+const TRAIL = 0.085;       // iz uzunluğu (saniye)
+const CLOSED = 0.25, OPEN = 1.15; // baş-işaret parmak mesafesi / avuç boyu
+// kumaş, sikke ve ten, yıldız, zerreler
+const PALETTES = [
+  [[.93,.90,.80],[.86,.52,.24],[.05,.72,.70],[1,.72,.28]],
+  [[1,.80,.52],[.80,.34,.16],[.80,.12,.20],[1,.62,.20]],
+  [[.66,.82,1],[.45,.50,.95],[.22,.34,.95],[.75,.92,1]]];
+/* ----------------------------- */
+const $ = id => document.getElementById(id);
+const say = (t, hide) => { $('msg').textContent = t; $('msg').style.opacity = 1; clearTimeout(say.t); if (hide) say.t = setTimeout(() => $('msg').style.opacity = 0, hide); };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+
+/* Her parçacık, şu anki ve az önceki konumu arasında kısa bir ışık çizgisi */
+const cv = $('gl'), gl = cv.getContext('webgl2', {antialias: true, alpha: false});
+if (!gl) { say('Bu tarayıcı WebGL2 desteklemiyor. Güncel Chrome veya Edge ile aç.'); throw Error('webgl2'); }
+const VS = `#version 300 es
+layout(location=0) in vec2 q; layout(location=1) in vec4 p; layout(location=2) in vec3 r;
+/* p: tür, u, v, ek   r: rastgele */
+uniform vec2 res,view; uniform float w,fit; uniform vec4 A,B; /* açı, etek, kol, zaman */
+uniform vec3 pal[4]; uniform vec4 off; uniform vec2 lean; uniform float rise; /* off: x, z, ölçek, görünürlük */ out vec4 col; out float edge;
+const float PI2=6.28318, FLOOR=-1.2;
+vec3 turn(vec3 v,float a){ float c=cos(a),s=sin(a); return vec3(c*v.x+s*v.z,v.y,-s*v.x+c*v.z); }
+vec3 pos(vec4 S,float cyc){
+ float f=S.y,arm=S.z,a=p.z*PI2; int k=int(p.x+.5); vec3 v;
+ if(k==0){ /* tennure */
+  float s=p.y,t0=mix(.13,.62,f),b=mix(.10,.95,f)+.001;
+  float rr=.13+1.15*(cos(t0)-cos(t0+b*s))/b, y=-1.15*(sin(t0+b*s)-sin(t0))/b;
+  rr*=1.+s*mix(.10,.035,f)*cos(a*11.);
+  y+=s*s*f*(.095*sin(a*4.+S.w*2.6)+.035*sin(a*7.-S.w*3.7));
+  v=vec3(cos(a)*rr,y,sin(a)*rr);
+ } else if(k==1){ /* gövde */
+  float y=p.y; float rr=mix(.125,.20,smoothstep(0.,.8,y))*(1.-.55*smoothstep(.86,1.,y));
+  v=vec3(cos(a)*rr,y*.68,sin(a)*rr*.68);
+ } else if(k==2){ /* baş */
+  float c=1.-2.*p.y,m=sqrt(1.-c*c); v=vec3(cos(a)*m*.083,.80+c*.11,sin(a)*m*.092);
+ } else if(k==3){ /* sikke */
+  float y=p.y; float rr=mix(.098,.078,y)*sqrt(1.-pow(y,9.)*.98); v=vec3(cos(a)*rr,.87+y*.33,sin(a)*rr);
+ } else if(k==4){ /* kollar: kapalıyken göğüste çapraz, açıkken sağ yukarı sol aşağı */
+  float g=p.w,e=arm*arm*(3.-2.*arm),u=p.y;
+  vec3 S0=vec3(g*.17,.60,0),E=mix(vec3(g*.27,.34,.13),vec3(g*.47,g<0.?.70:.60,.02),e);
+  vec3 H=mix(vec3(-g*.11,.55+.02*g,.20),vec3(g*.80,g<0.?1.02:.58,.06),e);
+  vec3 K=E*1.5-(S0+H)*.25, c=mix(mix(S0,K,u),mix(K,H,u),u), d=normalize(mix(K-S0,H-K,u));
+  vec3 n=normalize(cross(d,vec3(.1,.2,1.))),m=cross(d,n);
+  float rr=u>.9?.030:mix(.062,.078,u); v=c+(n*cos(a)+m*sin(a))*rr;
+ } else if(k==5){ /* ayaklar */
+  v=vec3(p.w*.065+cos(a)*.045,mix(-.25,FLOOR+.02,p.y),sin(a)*.045+.05*p.y*step(.93,p.y));
+ } else if(k==6){ /* Selçuklu yıldızı */
+  float R=length(p.yz),o=smoothstep(R*.2,R*.2+.25,f); v=vec3(p.y*o,FLOOR,p.z*o);
+  return turn(v,-S.w*.10);
+ } else { /* eteğin ucundan kopan zerreler */
+  float ph=S.w*mix(.16,.42,r.x)+r.y-cyc, rr=mix(.35,1.12,f)+ph*(1.5+r.z);
+  float ang=a+S.w*.5+ph*2.2; return vec3(off.x,0,off.y)+vec3(cos(ang)*rr,mix(-.95,-.45,f)+ph*(r.x*1.9-.35)+.05*sin(S.w*2.+r.z*9.),-sin(ang)*rr);
+ }
+ if(k>1&&k<4){ v.x-=(v.y-.68)*.22*arm; } /* baş hafif sağa eğik */
+ v=turn(v,S.x); float hgt=v.y-FLOOR; v.xz+=lean*hgt; v*=off.z; v.y=hgt*off.z+FLOOR; return v+vec3(off.x,0,off.y);
+}
+vec3 cam(vec3 v){ v.y+=.02; v=turn(v,view.x); float c=cos(view.y),s=sin(view.y); return vec3(v.x,c*v.y-s*v.z,s*v.y+c*v.z); }
+void main(){
+ int k=int(p.x+.5); float cyc=floor(A.w*mix(.16,.42,r.x)+r.y);
+ float body=(k>0&&k<4)||k==5?.25:k==4?.55:1.;
+ vec3 h=cam(pos(A,cyc)),t=cam(pos(mix(A,B,body),cyc));
+ float zh=6.-h.z,zt=6.-t.z; vec2 a=h.xy*fit*6./zh,b=t.xy*fit*6./zt,d=a-b; float L=length(d); vec2 u=L>.01?d/L:vec2(1,0);
+ float W=w*(.7+.6*r.y)*6./zh*(k==7?1.25:1.); float ext=max(0.,W-L)*.5; a+=u*ext; b-=u*ext;
+ gl_Position=vec4((mix(b,a,q.x)+vec2(-u.y,u.x)*q.y*W*.5)/res*2.+vec2(0,rise),0,1);
+ float front=smoothstep(-.12,.14,(h.z-cam(vec3(off.x,(off.z-1.)*1.2,off.y)).z)/max(off.z,.1)), al=1.; vec3 c=pal[0];
+ if(k==0){ al=mix(.16,.60,front)*mix(.6,1.,p.y)*mix(1.,.72,A.y); c=mix(c,pal[3],smoothstep(.965,.985,p.y)*.75); al*=1.+.9*smoothstep(.965,.985,p.y); }
+ else if(k==1){ al=mix(.06,.62,front); if(p.y<.07){c=pal[3];al*=1.3;} }
+ else if(k==2){ c=pal[1]*.8; al=mix(.05,.42,front); }
+ else if(k==3){ c=mix(pal[1],pal[3],.35); al=mix(.08,.7,front); }
+ else if(k==4){ al=.5; if(p.y>.9){c=pal[1]*1.15;al=.9;} }
+ else if(k==5){ al=.28*smoothstep(.05,.5,A.y); }
+ else if(k==6){ float R=length(p.yz); c=mix(pal[2],pal[3],p.w); al=(1.15-.17*R)*smoothstep(R*.2,R*.2+.22,A.y); }
+ else { float ph=A.w*mix(.16,.42,r.x)+r.y-cyc; c=mix(pal[3],pal[2],r.z*r.z); al=smoothstep(.0,.12,ph)*pow(1.-ph,1.5)*smoothstep(.08,.7,A.y)*.95; }
+ col=vec4(c,off.w*al*mix(.4,1.,q.x)/(1.+L/(W*(k==7?14.:4.5)))); edge=q.y; }`;
+const FS = `#version 300 es
+precision mediump float; in vec4 col; in float edge; out vec4 o;
+void main(){ o=vec4(col.rgb*col.a*(1.-.55*edge*edge),1); }`;
+const sh = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(x)); return x; };
+const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr); gl.useProgram(pr);
+const U = n => gl.getUniformLocation(pr, n), u = {res: U('res'), view: U('view'), w: U('w'), fit: U('fit'), A: U('A'), B: U('B'), pal: U('pal'), off: U('off'), lean: U('lean'), rise: U('rise')};
+const buf = (d, loc, size, stride, off, div) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, off); gl.vertexAttribDivisor(loc, div); };
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,-1,1,-1,0,1,1,1]), gl.STATIC_DRAW); buf(0, 0, 2, 0, 0, 0);
+const P = [], rnd = Math.random;
+const add = (n, f) => { for (let i = 0; i < n; i++) P.push(...f(i), rnd(), rnd(), rnd()); };
+add(12000, i => [0, i % 9 == 0 ? .97 + rnd() * .03 : Math.pow(rnd(), .62), rnd(), 0]);
+add(2600, () => [1, rnd(), rnd(), 0]);
+add(700, () => [2, rnd(), rnd(), 0]);
+add(1500, i => [3, i % 5 == 0 ? .9 + rnd() * .1 : rnd(), rnd(), 0]);
+add(3000, i => [4, rnd(), rnd(), i % 2 ? 1 : -1]);
+add(500, i => [5, rnd(), rnd(), i % 2 ? 1 : -1]);
+/* Figürün parçacıklarını karıştır: yoldaş semazenler listenin yalnızca başını çizer */
+for (let i = P.length / 7 - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); for (let c = 0; c < 7; c++) { const x = P[i * 7 + c]; P[i * 7 + c] = P[j * 7 + c]; P[j * 7 + c] = x; } }
+/* Zemin: iç içe geçmiş iki kareden oluşan sekiz köşeli yıldızlar */
+const segs = [];
+const star = (cx, cy, R, rot, gold) => { for (const o of [0, Math.PI / 4]) for (let k = 0; k < 4; k++) {
+  const a = rot + o + k * Math.PI / 2, b = a + Math.PI / 2;
+  segs.push([cx + R * Math.cos(a), cy + R * Math.sin(a), cx + R * Math.cos(b), cy + R * Math.sin(b), gold]); } };
+star(0, 0, .95, 0, 1); star(0, 0, 1.55, Math.PI / 8, 0); star(0, 0, 2.5, 0, 0); star(0, 0, 2.62, 0, 0);
+for (let k = 0; k < 8; k++) { const a = (k + .5) * Math.PI / 4; star(Math.cos(a) * 2.0, Math.sin(a) * 2.0, .34, a, 1); star(Math.cos(a) * 2.0, Math.sin(a) * 2.0, .17, a, 0); }
+const len = segs.map(g => Math.hypot(g[2] - g[0], g[3] - g[1])), total = len.reduce((a, b) => a + b);
+segs.forEach((g, i) => add(Math.round(9000 * len[i] / total), () => { const t = rnd(); return [6, g[0] + (g[2] - g[0]) * t, g[1] + (g[3] - g[1]) * t, g[4]]; }));
+add(2600, () => [7, 0, rnd(), 0]);
+const D = new Float32Array(P), N = D.length / 7;
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, D, gl.STATIC_DRAW);
+buf(0, 1, 4, 28, 0, 1); buf(0, 2, 3, 28, 16, 1);
+gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.clearColor(.012, .024, .045, 1);
+
+let dpr = 1;
+const size = () => { dpr = Math.min(devicePixelRatio || 1, 2); cv.width = innerWidth * dpr; cv.height = innerHeight * dpr; gl.viewport(0, 0, cv.width, cv.height); };
+addEventListener('resize', size); size();
+
+/* Durum */
+let pal = 0, open = 0, yawT = 0, pitchT = 0;             // hedefler
+let omega = 0, spin = 0, flare = 0, vF = 0, arm = 0, time = 0, yaw = 0, pitch = .28, last = performance.now();
+let px0 = 0, pz0 = 0, vx = 0, vz = 0, call = 0, zoom = 1, told = false;
+const ease = x => x * x * (3 - 2 * x);
+let seen = -1e9, touching = false; const hist = [];
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  const hand = now - seen < 600;
+  $('dot').classList.toggle('on', hand || touching);
+  if (!hand && !touching) { open *= Math.exp(-dt * 4); }
+ arm += (open - arm) * Math.min(1, dt * 3.5);                                // kollar ağır ağır açılır
+  omega += (SPEED * Math.pow(open, 1.3) + .06 - omega) * Math.min(1, dt * (open * SPEED > omega ? 1.1 : .8));
+  // her turda bir adım vurgusu ve uzun bir nefes: hız hiç sabit kalmaz
+  const beat = 1 + RHYTHM * (.7 * Math.sin(spin + .6) + .5 * Math.sin(time * .9));
+  spin += omega * beat * dt; time += dt * (.5 + flare * .5);
+  const lift = ease(clamp(omega / SPEED, 0, 1)) * (.86 + .14 * Math.sin(spin - .7) * RHYTHM / .3);
+  vF += ((lift - flare) * 16 - vF * 4.2) * dt; flare = clamp(flare + vF * dt, 0, 1.12);  // etek yaylanır, geriden gelir
+  // el nereye giderse semazen oraya süzülür; kendi hâlinde küçük bir daire çizer
+  const tx = yawT * .62 + .16 * flare * Math.cos(time * .55), tz = .20 * flare * Math.sin(time * .55);
+  vx += ((tx - px0) * 5 - vx * 3.6) * dt; vz += ((tz - pz0) * 5 - vz * 3.6) * dt; px0 += vx * dt; pz0 += vz * dt;
+  // el açık kaldıkça yoldaşlar birer birer katılır
+  if (open > .5 && flare > .5) call = Math.min(FRIENDS + 1.5, call + dt * .75); else call = Math.max(0, call - dt * (open < .25 ? 3 : .5));
+  if (call > .1 && !told) { told = true; say('Elini açık tut, diğerleri de semaya katılsın.', 5000); }
+  zoom += (1 - .27 * ease(clamp((call - 1) / 4, 0, 1)) - zoom) * Math.min(1, dt * 1.2);
+  yaw = .16 * Math.sin(time * .13); pitch += (.32 + pitchT * .42 + (1 - zoom) * .5 - pitch) * Math.min(1, dt * 3);
+  const A = [spin, flare, arm, time]; hist.push([now, ...A]);
+  while (hist.length > 2 && hist[1][0] <= now - TRAIL * 1000) hist.shift();
+  const B = hist[0].slice(1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const fit = Math.min(cv.height * .29, cv.width * .34) * zoom;
+  gl.uniform2f(u.res, cv.width, cv.height); gl.uniform2f(u.view, yaw, pitch); gl.uniform1f(u.fit, fit); gl.uniform1f(u.rise, (1 - zoom) * (cv.width > cv.height ? 1.15 : .5)); gl.uniform3fv(u.pal, PALETTES[pal].flat());
+  const draw = (n, a, b, x, z, sc, al, w) => {
+    gl.uniform4fv(u.A, a); gl.uniform4fv(u.B, b); gl.uniform4f(u.off, x, z, sc, al); gl.uniform1f(u.w, Math.max(1.2 * dpr, fit * w));
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n); };
+  gl.uniform2f(u.lean, clamp(vx * .16, -.2, .2), clamp(vz * .16, -.2, .2));
+  draw(N, A, B, px0, pz0, 1, 1, .0088);
+  gl.uniform2f(u.lean, 0, 0);
+  for (let i = 0; i < FRIENDS; i++) {
+    const j = ease(clamp((call - 1 - i) / 1.4, 0, 1)); if (j < .01) continue;
+    const k = (i * 3) % 8, a = (k + .5) * Math.PI / 4 + time * .10, f = .80 + .05 * ((i * 5) % 8), ph = i * 2.1;
+    const st = S => [S[0] * f + ph, S[1] * j * (.9 + .1 * Math.sin(S[0] * f + ph)), S[2] * j, S[3] + ph];
+    draw(3400, st(A), st(B), Math.cos(a) * 2, Math.sin(a) * 2, .46, j * .85, .0066);
+  }
+  window.__state = {open, R: flare, hand, omega: omega * beat, call};
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* Fare / dokunma: basılı tut = sema, sürükle = gezdir, iki parmak = aç-kapa */
+const pts = new Map();
+const point = () => {
+  const p = [...pts.values()]; touching = p.length > 0; if (!touching) return;
+  open = p.length > 1 ? clamp((Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) - 60) / (Math.min(innerWidth, innerHeight) * .7), 0, 1) : 1;
+  yawT = (p[0].x / innerWidth - .5) * 2; pitchT = (p[0].y / innerHeight - .5) * 1.4;
+};
+cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); pts.set(e.pointerId, {x: e.clientX, y: e.clientY}); point(); });
+cv.addEventListener('pointermove', e => { if (pts.has(e.pointerId)) { pts.set(e.pointerId, {x: e.clientX, y: e.clientY}); point(); } });
+for (const t of ['pointerup', 'pointercancel']) cv.addEventListener(t, e => { pts.delete(e.pointerId); point(); });
+
+/* El takibi: MediaPipe Hands. Görüntü cihazdan çıkmaz. */
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const vid = $('vid'), pv = $('prev'), px = pv.getContext('2d');
+let hands, stream, running = false;
+function onHands(res) {
+  if (!running) return;
+  const W = pv.width, H = pv.height, l = res.multiHandLandmarks && res.multiHandLandmarks[0];
+  px.save(); px.translate(W, 0); px.scale(-1, 1); px.drawImage(res.image, 0, 0, W, H);
+  if (l) {
+    px.strokeStyle = '#38f0f0'; px.lineWidth = 3; px.beginPath();
+    for (const [a, b] of BONES) { px.moveTo(l[a].x * W, l[a].y * H); px.lineTo(l[b].x * W, l[b].y * H); } px.stroke();
+    px.fillStyle = '#fff'; for (const i of [4, 8]) { px.beginPath(); px.arc(l[i].x * W, l[i].y * H, 6, 0, 7); px.fill(); }
+    const asp = vid.videoWidth / vid.videoHeight, d = (a, b) => Math.hypot((l[a].x - l[b].x) * asp, l[a].y - l[b].y);
+    const palm = Math.max(d(0, 9), d(5, 17) * 1.4, .02);
+    const fist = [8, 12, 16, 20].every(i => d(i, 0) < d(i - 2, 0)) && d(4, 8) < palm * .65;   // yumruk = tam kapalı
+    const v = fist ? 0 : clamp((d(4, 8) / palm - CLOSED) / (OPEN - CLOSED), 0, 1);
+    if (!touching) { open += (v - open) * .6; yawT = (.5 - l[9].x) * 2; pitchT = (l[9].y - .5) * 1.4; }
+    if (performance.now() - seen > 3000) say('Parmaklarını yavaşça aç, sema başlasın.', 5000);
+    seen = performance.now();
+  }
+  px.restore();
+}
+const load = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.crossOrigin = 'anonymous'; s.onload = ok; s.onerror = () => { s.remove(); no(Error('cdn')); }; document.head.append(s); });
+async function loop() {
+  while (running) {
+    if (vid.readyState >= 2) await hands.send({image: vid});
+    await new Promise(r => setTimeout(r, 8));
+  }
+}
+function stop() { running = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; pv.style.display = 'none'; $('cam').textContent = 'Kamerayı aç'; }
+$('cam').onclick = async () => {
+  if (running) { stop(); say('Kamera kapandı.', 2500); return; }
+  const b = $('cam'); b.disabled = true;
+  try {
+    if (!navigator.mediaDevices || !isSecureContext) throw Error('secure');
+    if (window.top !== window) throw Error('frame');
+    say('Kamera izni bekleniyor…');
+    stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: {ideal: 640}, height: {ideal: 480}}, audio: false});
+    vid.srcObject = stream; await vid.play();
+    say('El takibi yükleniyor, ilk açılışta biraz sürebilir…');
+    if (!window.Hands) await load(CDN + 'hands.js');
+    if (!hands) {
+      const h = new Hands({locateFile: f => CDN + f});
+      h.setOptions({maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: .6, minTrackingConfidence: .5});
+      h.onResults(onHands); await h.initialize(); hands = h;
+    }
+    running = true; pv.height = Math.round(pv.width * vid.videoHeight / vid.videoWidth); pv.style.display = 'block';
+    b.textContent = 'Kamerayı kapat'; say('Elini kameraya göster.');
+    loop().catch(e => { console.error(e); stop(); say('El takibi durdu. Kamerayı yeniden aç.'); });
+  } catch (e) {
+    console.error(e); stop();
+    const local = location.protocol !== 'https:' && location.hostname !== 'localhost';
+    say(e.message === 'frame' ? 'Önizleme içinde kamera çalışmaz. Sayfayı tarayıcıda kendi sekmesinde aç.'
+      : e.name === 'NotAllowedError' && local ? 'Tarayıcı, dosyadan açılan sayfaya kamera izni vermedi. Sayfayı https bir adresten aç.'
+      : e.message === 'secure' ? 'Tarayıcı bu adreste kameraya izin vermiyor. Dosyayı bilgisayarda Chrome ile aç veya https bir siteye yükle.'
+      : e.name === 'NotAllowedError' ? 'Kamera izni verilmedi. Adres çubuğundan izin verip tekrar dene.'
+      : e.name === 'NotFoundError' ? 'Kamera bulunamadı.' : e.name === 'NotReadableError' ? 'Kamerayı başka bir uygulama kullanıyor.'
+      : 'El takibi yüklenemedi. İnternet bağlantını kontrol edip tekrar dene.');
+  }
+  b.disabled = false;
+};
+$('col').onclick = () => pal = (pal + 1) % PALETTES.length;
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.().catch(() => {});
+addEventListener('keydown', e => { if (e.key === 'h') document.body.classList.toggle('clean'); });
+}
+</script></body></html>
